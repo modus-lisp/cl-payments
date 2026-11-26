@@ -4,8 +4,15 @@
 ;;;; and the asynchronous read loop everything above this sits on.
 ;;;;
 ;;;; Shaped after cl-consensus's peer.lisp: a PEER owns a connection and a
-;;;; handler table, a background thread reads messages and dispatches them, and
-;;;; callers register interest with ON rather than reading the socket themselves.
+;;;; handler table, messages are read and dispatched for it, and callers register
+;;;; interest with ON rather than reading the socket themselves.
+;;;;
+;;;; Over plain TCP a peer is a connection of cl-consensus's net layer (see
+;;;; net-stream.lisp), on SBCL and on modus alike: it has no read thread.  Its
+;;;; messages are handled, on the thread that pumps the net layer, as they arrive
+;;;; (START-READ-LOOP), and the responder's handshake runs the same way
+;;;; (ACCEPT-ASYNC), so a node that dials itself does not deadlock.  A peer over
+;;;; another transport (:tor) keeps a read thread: its stream is that thread's.
 ;;;; The difference is what's underneath — a BOLT #8 NOISE session instead of a
 ;;;; raw socket, so every message in and out is encrypted and authenticated.
 ;;;;
@@ -25,7 +32,7 @@
   (:export
    #:peer #:peer-p #:peer-node-id #:peer-session #:peer-features
    #:peer-alive-p #:peer-connected-at #:peer-their-init #:peer-log #:peer-last-error
-   #:connect #:accept #:disconnect #:send-message #:on
+   #:connect #:accept #:accept-async #:disconnect #:send-message #:on
    #:start-read-loop #:run-read-loop
    #:ping #:send-warning #:send-error #:pong-required-p #:+max-pong-bytes+
    #:+msg-init+ #:+msg-error+ #:+msg-warning+ #:+msg-ping+ #:+msg-pong+
@@ -273,34 +280,78 @@
   ;; connect-time read timeout kills the loop on the first quiet gap and it looks
   ;; like the peer dropped us.
   (tp:noise-clear-timeout (peer-session p))
+  (when (%net-stream-p p)
+    ;; No thread to block: read events-first, then wait here, pumping, until the
+    ;; peer is gone -- for callers that want RUN-READ-LOOP's blocking shape.
+    (start-read-loop p)
+    (loop while (peer-alive-p p) do (cl-consensus.netloop:pause-for 0.25))
+    (return-from run-read-loop nil))
   (unwind-protect
-       (loop while (peer-alive-p p) do
-         (multiple-value-bind (type payload)
-             (w:decode-message (tp:noise-recv (peer-session p)))
-           (cond
-             ((= type +msg-ping+) (handle-ping p payload) (dispatch p type payload))
-             ((= type +msg-pong+) (dispatch p type payload))
-             ((= type +msg-warning+)
-              (peer-log p "warning: ~a" (decode-error payload))
-              (dispatch p type payload))
-             ((= type +msg-error+)
-              (peer-log p "error: ~a" (decode-error payload))
-              (dispatch p type payload)
-              ;; An `error` with an all-zero channel_id ends the connection.
-              (let ((chan (ignore-errors (w:r-bytes (w:make-reader payload) 32))))
-                (when (and chan (every #'zerop chan))
-                  (setf (peer-alive-p p) nil))))
-             (t (dispatch p type payload)))))
+       (loop while (peer-alive-p p) do (%handle-one-message p))
     (setf (peer-alive-p p) nil)))
 
-(defun start-read-loop (p)
-  "Run the read loop on its own thread, as cl-consensus's peer layer does, so a
-   caller can drive the connection without owning it.
+(defun %handle-one-message (p)
+  "Read one message from P and act on it: ping, error and warning here, the
+   rest to the registered handlers."
+  (multiple-value-bind (type payload)
+      (w:decode-message (tp:noise-recv (peer-session p)))
+    (cond
+      ((= type +msg-ping+) (handle-ping p payload) (dispatch p type payload))
+      ((= type +msg-pong+) (dispatch p type payload))
+      ((= type +msg-warning+)
+       (peer-log p "warning: ~a" (decode-error payload))
+       (dispatch p type payload))
+      ((= type +msg-error+)
+       (peer-log p "error: ~a" (decode-error payload))
+       (dispatch p type payload)
+       ;; An `error` with an all-zero channel_id ends the connection.
+       (let ((chan (ignore-errors (w:r-bytes (w:make-reader payload) 32))))
+         (when (and chan (every #'zerop chan))
+           (setf (peer-alive-p p) nil))))
+      (t (dispatch p type payload)))))
 
-   Call this from a LONG-LIVED thread.  In SBCL a socket opened by a thread is
-   torn down when that thread exits, so spawning the loop from an ephemeral
-   worker gives you a connection that dies for no visible reason."
+(defun %net-stream-p (p)
+  (clp-net:conn-stream-p (tp:noise-stream (peer-session p))))
+
+(defun %net-drain (p c on-close)
+  "P's connection C has input: handle every message whose length header is in.
+   (A body still in flight is waited for, pumping.)  When the connection has
+   closed and nothing is left, P is dead and ON-CLOSE runs, once."
+  (progn
+    (handler-case
+        (loop while (and (peer-alive-p p)
+                         (>= (cl-consensus.netloop:conn-available c) 18))   ; the encrypted length
+              do (%handle-one-message p))
+      (error (e)
+        (setf (peer-last-error p) e)
+        (peer-log p "read loop ended: ~a" e)
+        (setf (peer-alive-p p) nil)))
+    (when (or (not (peer-alive-p p))
+              (and (cl-consensus.netloop:netconn-eof c)
+                   (< (cl-consensus.netloop:conn-available c) 18)))
+      (when (peer-alive-p p) (setf (peer-alive-p p) nil))
+      (setf (cl-consensus.netloop:netconn-on-data c) nil)
+      (cl-consensus.netloop:net-close c)
+      (when on-close (funcall on-close)))))
+
+(defun start-read-loop (p &key on-close)
+  "Start handling P's messages as they arrive; return P.  ON-CLOSE, if given, runs
+   once when the peer goes away.
+
+   Over the net layer (plain TCP) there is no read thread: the connection's ON-DATA
+   handles messages on the thread that pumps.  Otherwise the read loop gets its own
+   thread, as cl-consensus's peer layer does for such streams -- call this from a
+   LONG-LIVED thread then: in SBCL a socket opened by a thread is torn down when that
+   thread exits."
   (tp:noise-clear-timeout (peer-session p))
+  (when (%net-stream-p p)
+    (let ((c (clp-net:stream-conn (tp:noise-stream (peer-session p)))))
+      ;; Each run binds its own EC scratch: gossip signature checks run in handlers, and
+      ;; on SBCL two pumping threads may run two peers' handlers at once.
+      (setf (cl-consensus.netloop:netconn-on-data c)
+            (lambda (c) (c:with-ec-scratch (%net-drain p c on-close))))
+      (cl-consensus.netloop:conn-kick c))
+    (return-from start-read-loop p))
   (setf (peer-thread p)
         (bt:make-thread (lambda ()
                           ;; Each peer thread needs its OWN EC scratch: gossip
@@ -311,7 +362,8 @@
                            (handler-case (run-read-loop p)
                              (error (e)
                                (setf (peer-last-error p) e)
-                               (peer-log p "read loop ended: ~a" e)))))
+                               (peer-log p "read loop ended: ~a" e)))
+                           (when on-close (funcall on-close))))
                         :name "ln-peer-read-loop"))
   p)
 
@@ -356,6 +408,21 @@
     (let ((p (%wrap session :features features :chain-hashes chain-hashes :log log)))
       (when read-loop (start-read-loop p))
       p)))
+
+(defun accept-async (stream local-privkey on-peer
+                     &key closer (features f:*default-features*) chain-hashes
+                          (log *standard-output*) on-error)
+  "ACCEPT for a net-layer STREAM, driven by input: the handshake runs as bytes arrive
+   (see TP:ACCEPT-PEER-ASYNC), then `init' is exchanged and ON-PEER gets the peer,
+   which has no read loop yet -- the caller starts one (START-READ-LOOP)."
+  (tp:accept-peer-async stream local-privkey
+                        (lambda (session)
+                          (handler-case
+                              (funcall on-peer (%wrap session :features features
+                                                              :chain-hashes chain-hashes :log log))
+                            (error (e) (ignore-errors (tp:noise-close session))
+                              (when on-error (funcall on-error e)))))
+                        :closer closer :on-error on-error))
 
 (defun disconnect (p &optional reason)
   (when (and reason (peer-alive-p p))

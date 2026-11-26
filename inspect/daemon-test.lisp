@@ -44,22 +44,13 @@
       (progn (incf *fails*) (format t "~&    FAIL  ~a~@[ — ~a~]~%" label detail)))
   result)
 
-(defun free-port (start)
-  (loop for port from start below (+ start 200)
-        do (handler-case
-               (let ((sock (cl-transport.listeners:tcp-listen port :address "127.0.0.1")))
-                 (sb-bsd-sockets:socket-close sock)
-                 (return port))
-             (error () nil))
-        finally (error "no free port")))
-
 (defun wait-for (label seconds pred)
   "Poll PRED for up to SECONDS.  Everything here is asynchronous: a message
    sent is not a message handled, and the only honest check is 'did the other
    side eventually do the right thing'."
   (loop repeat (* 20 seconds)
         do (when (funcall pred) (return (ok label t)))
-           (sleep 0.05)
+           (cl-consensus.netloop:pause-for 0.05)   ; deliver: every node's handlers run here
         finally (return (ok label nil (format nil "not within ~ds" seconds)))))
 
 (defun fresh-node (name port)
@@ -97,20 +88,20 @@
   (setf *checks* 0 *fails* 0)
   (w:select-network :signet)
   (format t "~&=== daemon: two nodes, one channel, both directions, and a close ===~%")
-  (let* ((pa (free-port 19700)) (pb (free-port (1+ pa))) (pt (free-port (1+ pb))) (pc (free-port (1+ pt)))
-         (a (fresh-node "a" pa)) (b (fresh-node "b" pb))
+  ;; Port 0 everywhere: each listener takes an ephemeral port and the node says which.
+  (let* ((a (fresh-node "a" 0)) (b (fresh-node "b" 0))
          ;; A third node that is nobody's peer: the watchtower A reports to.
-         (tower (fresh-node "tower" pt))
+         (tower (fresh-node "tower" 0))
          ;; ONE mock chain, seen by all: what B broadcasts, everyone's watcher sees.
          (chain (chn:make-mock-chain :height 100)))
     (setf (n:node-chain a) chain (n:node-chain b) chain (n:node-chain tower) chain)
     (n:start a) (n:start b) (n:start tower)
-    (n:start-control-server tower pc)
-    (setf (n:node-towers a) (list (format nil "127.0.0.1:~d" pc)))
+    (n:start-control-server tower 0)
+    (setf (n:node-towers a) (list (format nil "127.0.0.1:~d" (n::node-control-port tower))))
     (unwind-protect
          (progn
            ;; ---- connect --------------------------------------------------------
-           (n:connect-to a (format nil "~a@127.0.0.1:~d" (c:bytes->hex (n:node-id b)) pb) :keep-alive nil)
+           (n:connect-to a (format nil "~a@127.0.0.1:~d" (c:bytes->hex (n:node-id b)) (n:node-port b)) :keep-alive nil)
            (wait-for "B sees A as a peer" 5 (lambda () (plusp (n:node-peer-count b))))
            (wait-for "A sees B as a peer" 5 (lambda () (plusp (n:node-peer-count a))))
 

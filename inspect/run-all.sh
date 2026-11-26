@@ -49,6 +49,11 @@ run_gate "loopback" "$SBCL" --non-interactive \
   --load inspect/loopback-test.lisp \
   --eval '(unless (loopback-test:run) (sb-ext:exit :code 1))'
 
+# Own process: the JSON-RPC chain view against a stand-in bitcoind on loopback.
+run_gate "rpc-chain" "$SBCL" --non-interactive \
+  --load inspect/rpc-chain-test.lisp \
+  --eval '(unless (rpc-chain-test:run) (sb-ext:exit :code 1))'
+
 # Own process: two daemons over TCP, threads and all.
 run_gate "daemon" "$SBCL" --non-interactive \
   --load inspect/daemon-test.lisp \

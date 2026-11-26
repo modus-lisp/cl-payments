@@ -16,14 +16,19 @@
 ;;;;     `revoke_and_ack` the other — and neither side controls the pacing.
 ;;;;
 ;;;; Shaped after cl-consensus's node.lisp: one long-lived process owning a peer
-;;;; registry, a listener, and the persistent state, with a thread per connection.
+;;;; registry, a listener, and the persistent state.
 ;;;;
-;;;; The thread rule is not stylistic.  In SBCL a socket is torn down when the
-;;;; thread that created it exits, so an accept callback that spawns a reader and
-;;;; returns leaves the stream with a NIL buffer and the next write dies deep
-;;;; inside SB-IMPL with an error that says nothing about threads.  The accepting
-;;;; thread BECOMES the connection's owner here, which is why ON-INBOUND ends in
-;;;; RUN-READ-LOOP rather than START-READ-LOOP.
+;;;; THE THREADS.  One OWNER thread is the node: the peer registry, the channels and
+;;;; every peer's handlers belong to it.  The sockets belong to cl-consensus's net
+;;;; thread (cl-consensus.netloop; see net-stream.lisp), which hands the owner bytes
+;;;; over copying channels, and the owner handles them when it PUMPS -- in every
+;;;; wait (CL-CONSENSUS.NETLOOP:PAUSE-FOR) and in SERVE-FOREVER, the daemon's main
+;;;; loop, which also runs the file commands and the chain watcher.  The same on
+;;;; SBCL and on modus: there a thread may not store its objects where another can
+;;;; reach them, so a thread per connection writing the node's tables cannot work,
+;;;; and one design is one design to test.  Inbound connections handshake as their
+;;;; bytes arrive (P:ACCEPT-ASYNC) and peers are read as their messages arrive
+;;;; (P:START-READ-LOOP), so nothing parks the owner for a connection's life.
 
 (defpackage #:cl-payments.node
   (:use #:cl)
@@ -54,7 +59,8 @@
    #:ck-index #:ck-funding #:ck-revocation #:ck-payment #:ck-delayed #:ck-htlc #:ck-seed
    #:node-error #:pay-invoice #:node-router #:run-command-loop
    #:open-channel-to #:funding-confirmed #:close-channel #:node-privkey #:node-payments
-   #:node-chain #:node-height #:start-watcher #:force-close #:watch-once
+   #:node-chain #:node-height #:start-watcher #:serve-forever #:run-commands-once
+   #:force-close #:watch-once
    #:mint-invoice #:node-invoices #:handle-command #:start-control-server #:node-control-port
    #:node-funding-depth #:node-towers #:node-tower-store #:offer-to-towers #:control-call
    #:node-utxos #:deposit-script #:deposit-privkey
@@ -1561,11 +1567,17 @@
       (error (e) (r "(:status :error :message ~s)" (princ-to-string e))))))
 
 (defun run-command-loop (node)
-  "The file-based command channel.  Kept alongside the socket: it needs no
-   client at all, which a shell script on the box appreciates."
+  "The file-based command channel, forever (see RUN-COMMANDS-ONCE; SERVE-FOREVER
+   runs it from the daemon's own loop)."
+  (loop (run-commands-once node)
+        (cl-consensus.netloop:pause-for 0.5)))
+
+(defun run-commands-once (node)
+  "The file-based command channel: run every pending commands/*.cmd.  Kept alongside
+   the socket: it needs no client at all, which a shell script on the box appreciates."
   (let ((dir (merge-pathnames "commands/" (node-dir node))))
     (ensure-directories-exist dir)
-    (loop
+    (progn
       (dolist (f (directory (merge-pathnames "*.cmd" dir)))
         (let* ((form (handler-case (with-open-file (s f) (read s)) (error () nil)))
                (result (make-pathname :type "result" :defaults f)))
@@ -1583,8 +1595,7 @@
                                          (node-payments node)))))
                 (when p
                   (setf (pay-result-path p) result)
-                  (unless (eq (pay-status p) :pending) (write-result p))))))))
-      (sleep 0.5))))
+                  (unless (eq (pay-status p) :pending) (write-result p)))))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; The control socket
@@ -1603,24 +1614,18 @@
                    (t (vector-push-extend b buf))))))
 
 (defun start-control-server (node port)
-  (setf (node-control-port node) port
-        (node-control-closer node)
-        (tr:expose (lambda (stream peer-plist)
-                     (declare (ignore peer-plist))
-                     ;; The listener hands us a byte stream (it is the same one
-                     ;; the Noise transport uses), so lines are assembled by hand.
-                     (handler-case
-                         (loop for line = (%read-byte-line stream)
-                               while line
-                               do (let* ((form (handler-case (let ((*read-eval* nil)) (read-from-string line))
-                                                 (error () nil)))
-                                         (reply (if (consp form) (handle-command node form)
-                                                    "(:status :error :message \"unreadable\")")))
-                                    (write-sequence (sb-ext:string-to-octets (format nil "~a~%" reply) :external-format :utf-8) stream)
-                                    (finish-output stream)))
-                       (error () nil)))
-                   :backend :tcp :host "127.0.0.1" :port port))
-  (nlog node "control socket on 127.0.0.1:~d" port))
+  "The control socket on 127.0.0.1:PORT (0: an ephemeral port; NODE-CONTROL-PORT says
+   which).  Each line is answered as it arrives, on the thread that pumps the net layer."
+  (multiple-value-bind (closer bound)
+      (clp-net:serve-lines (lambda (line)
+                             (let ((form (handler-case (let ((*read-eval* nil)) (read-from-string line))
+                                           (error () nil))))
+                               (if (consp form) (handle-command node form)
+                                   "(:status :error :message \"unreadable\")")))
+                           :host "127.0.0.1" :port port)
+    (setf (node-control-port node) bound
+          (node-control-closer node) closer))
+  (nlog node "control socket on 127.0.0.1:~d" (node-control-port node)))
 
 (defun open-channel-to (node peer-id funding-sat &key (push-msat 0) fund-fn (announce t))
   "Start a channel with a connected peer.  FUND-FN receives the funding
@@ -2179,7 +2184,24 @@
       (save-state node))
     h))
 
+(defun serve-forever (node &key (tick 0.5) (watch-every 3))
+  "The daemon's main loop, on the thread that owns NODE: pump the net layer (which runs
+   every peer's and the control socket's handlers), run file commands every TICK seconds
+   and the chain watcher every WATCH-EVERY seconds.  Returns when NODE stops."
+  (let ((last-watch 0))
+    (loop while (node-alive-p node) do
+      (handler-case (run-commands-once node)
+        (error (e) (nlog node "commands: ~a" e)))
+      (when (and (node-chain node)
+                 (>= (- (get-universal-time) last-watch) watch-every))
+        (setf last-watch (get-universal-time))
+        (handler-case (watch-once node)
+          (error (e) (nlog node "watcher: ~a" e))))
+      (cl-consensus.netloop:pause-for tick))))
+
 (defun start-watcher (node &key (interval 3))
+  "The chain watcher on a thread of its own.  SERVE-FOREVER runs it from the daemon's own
+   loop instead (on modus a second thread may not write the node's tables)."
   (setf (node-watcher-thread node)
         (bt:make-thread (lambda ()
                           (loop while (node-alive-p node)
@@ -2280,17 +2302,16 @@
 ;;; ----------------------------------------------------------------------------
 
 (defun control-call (host port form)
-  "One form to another daemon's control socket; returns the reply string."
-  (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  "One form to another daemon's control socket; returns the reply string.  Over the
+   net layer, so waiting for the reply pumps it: the other daemon may be in this
+   process, answering on this very thread (a test, or a node that is its own tower)."
+  (multiple-value-bind (stream closer) (clp-net:dial host port :timeout 10)
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect sock (sb-bsd-sockets:make-inet-address host) port)
-           (let ((stream (sb-bsd-sockets:socket-make-stream sock :input t :output t
-                                                                 :element-type '(unsigned-byte 8))))
-             (write-sequence (sb-ext:string-to-octets (format nil "~a~%" form) :external-format :utf-8) stream)
-             (finish-output stream)
-             (%read-byte-line stream)))
-      (sb-bsd-sockets:socket-close sock))))
+           (write-sequence (sb-ext:string-to-octets (format nil "~a~%" form) :external-format :utf-8) stream)
+           (finish-output stream)
+           (%read-byte-line stream))
+      (funcall closer))))
 
 (defun tower-blob (txid penalty-tx)
   "Encrypt PENALTY-TX under TXID.  Returns (values hint-hex blob-hex)."
@@ -2510,31 +2531,32 @@
     (remhash (%hex (p:peer-node-id peer)) (node-peers node))))
 
 (defun on-inbound (node stream closer)
-  "Handle one inbound connection, IN THIS THREAD for its whole life.
-
-   Returning here would let SBCL tear the socket down — see the file header.  So
-   this blocks in RUN-READ-LOOP until the peer goes away."
-  (handler-case
-      (let ((peer (p:accept stream (node-privkey node) :closer closer
-                            :features (node-features node)
-                            :chain-hashes (list (w:chain-hash))
-                            :log nil :read-loop nil)))
-        (install-handlers node peer)
-        (register-peer node peer)
-        (nlog node "inbound peer ~a (~d channel~:p with them)"
-              (subseq (%hex (p:peer-node-id peer)) 0 16)
-              (length (channels-with node (p:peer-node-id peer))))
-        (readvertise node peer)
-        (request-gossip node peer)
-        (unwind-protect (p:run-read-loop peer)
-          (unregister-peer node peer)
-          (nlog node "peer ~a disconnected" (subseq (%hex (p:peer-node-id peer)) 0 16))))
-    (error (e) (nlog node "inbound connection failed: ~a" e))))
+  "Handle one inbound connection, and return at once: the handshake runs as its bytes
+   arrive (P:ACCEPT-ASYNC), then the peer is read as its messages arrive and cleaned up
+   when it goes.  This thread is the whole node (see the file header), so it must not
+   park here for the connection's life."
+  (p:accept-async stream (node-privkey node)
+                  (lambda (peer)
+                    (install-handlers node peer)
+                    (register-peer node peer)
+                    (nlog node "inbound peer ~a (~d channel~:p with them)"
+                          (subseq (%hex (p:peer-node-id peer)) 0 16)
+                          (length (channels-with node (p:peer-node-id peer))))
+                    (readvertise node peer)
+                    (request-gossip node peer)
+                    (p:start-read-loop peer
+                                       :on-close (lambda ()
+                                                   (unregister-peer node peer)
+                                                   (nlog node "peer ~a disconnected"
+                                                         (subseq (%hex (p:peer-node-id peer)) 0 16)))))
+                  :closer closer :features (node-features node)
+                  :chain-hashes (list (w:chain-hash)) :log nil
+                  :on-error (lambda (e) (nlog node "inbound connection failed: ~a" e))))
 
 (defun connect-to (node uri &key (keep-alive t))
-  "Dial a peer.  With KEEP-ALIVE the calling thread becomes the connection's
-   owner and blocks; otherwise a reader thread is spawned and the caller must
-   itself outlive the connection."
+  "Dial a peer; its messages are handled as they arrive (P:START-READ-LOOP), and it is
+   unregistered when it goes.  With KEEP-ALIVE this blocks, pumping, until it is gone;
+   otherwise it returns the peer."
   (let* ((at (position #\@ uri)) (colon (position #\: uri :from-end t)))
     (unless (and at colon) (error 'node-error :detail (format nil "bad uri ~a" uri)))
     (let* ((node-id (c:hex->bytes (subseq uri 0 at)))
@@ -2549,10 +2571,10 @@
       (nlog node "connected to ~a" (subseq (%hex node-id) 0 16))
       (readvertise node peer)
       (request-gossip node peer)
-      (if keep-alive
-          (unwind-protect (p:run-read-loop peer)
-            (unregister-peer node peer))
-          (progn (p:start-read-loop peer) peer)))))
+      (p:start-read-loop peer :on-close (lambda () (unregister-peer node peer)))
+      (when keep-alive
+        (loop while (p:peer-alive-p peer) do (cl-consensus.netloop:pause-for 0.25)))
+      peer)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Lifecycle
@@ -2568,11 +2590,13 @@
   (load-tower-store node)
   (load-utxos node)
   (load-state node)
-  (setf (node-listener-closer node)
-        (tr:expose (lambda (stream peer-plist)
-                     (declare (ignore peer-plist))
-                     (on-inbound node stream nil))
-                   :backend :tcp :host "127.0.0.1" :port (node-port node)))
+  (multiple-value-bind (closer bound)
+      (clp-net:expose (lambda (stream peer-plist)
+                        (declare (ignore peer-plist))
+                        (on-inbound node stream nil))
+                      :host "127.0.0.1" :port (node-port node))
+    (setf (node-listener-closer node) closer
+          (node-port node) bound))
   (setf (node-alive-p node) t)
   (nlog node "listening on 127.0.0.1:~d as~%           ~a"
         (node-port node) (%hex (node-id node)))

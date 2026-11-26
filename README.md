@@ -79,14 +79,18 @@ make together — is what the devnet is for.
     git clone --recursive https://github.com/modus-lisp/cl-payments
     cd cl-payments && inspect/run-all.sh
 
-Needs SBCL and Quicklisp with `ironclad`, `usocket` and `bordeaux-threads`.
-Running the daemon:
+Needs SBCL (or modus) and Quicklisp's `bordeaux-threads` and
+`trivial-gray-streams`. Running the daemon:
 
     CLP_DIR=~/clp CLP_PORT=9735 CLP_NETWORK=signet \
     CLP_BITCOIN_CLI="bitcoin-cli -signet" CLP_CONTROL_PORT=9835 \
     sbcl --non-interactive --load bin/cl-payments.lisp
 
-with a 32-byte hex `node.key` in `CLP_DIR`. Commands are one s-expression per
+with a 32-byte hex `node.key` in `CLP_DIR`. `CLP_BITCOIN_RPC=host:port` (with
+`CLP_BITCOIN_COOKIE=<datadir>/.cookie`) speaks bitcoind's JSON-RPC instead of
+running `bitcoin-cli`, which a Lisp without subprocesses needs. The daemon's own
+thread is the node: one net thread owns the sockets (cl-consensus's net layer) and
+everything else runs on that thread as input arrives, on SBCL and modus alike. Commands are one s-expression per
 line on the control socket (or a file dropped in `CLP_DIR/commands/`):
 `(:info)`, `(:channels)`, `(:invoice :amount-msat N :description "...")`,
 `(:pay :bolt11 "...")`, `(:close :channel "...")`, `(:force-close ...)`,

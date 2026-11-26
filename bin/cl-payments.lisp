@@ -8,6 +8,9 @@
 ;;;;   CLP_PORT     port to listen on                        (default 9935)
 ;;;;   CLP_NETWORK  mainnet | testnet | signet | regtest     (default signet)
 ;;;;   CLP_BITCOIN_CLI  "bitcoin-cli -signet -datadir=..." — the chain view (optional)
+;;;;   CLP_BITCOIN_RPC  host:port of bitcoind's JSON-RPC — the chain view without a
+;;;;                    subprocess (what modus uses); with CLP_BITCOIN_COOKIE, the
+;;;;                    path of bitcoind's .cookie
 ;;;;   CLP_CONTROL_PORT localhost control socket, one form per line (optional)
 ;;;;   CLP_FUNDING_DEPTH confirmations before a funding counts (default 3)
 ;;;;   CLP_TOWERS       comma-separated host:port control sockets of watchtowers
@@ -38,32 +41,31 @@
     (format s "~d~%" (sb-posix:getpid)))
   ;; A chain view, if we were told where bitcoind is.  Without one the daemon
   ;; still runs — it just cannot confirm fundings, see closes, or punish.
-  (let ((cli (env "CLP_BITCOIN_CLI")))
-    (when cli
-      (setf (cl-payments.node:node-chain node) (cl-payments.chain:make-bitcoind cli))
-      (format t "~&chain view: ~a~%" cli)))
+  (let ((cli (env "CLP_BITCOIN_CLI")) (rpc (env "CLP_BITCOIN_RPC")))
+    (cond
+      (rpc
+       (let ((colon (position #\: rpc :from-end t)))
+         (setf (cl-payments.node:node-chain node)
+               (cl-payments.chain:make-bitcoind-rpc (subseq rpc 0 colon) (parse-integer (subseq rpc (1+ colon)))
+                                                    :cookie-file (env "CLP_BITCOIN_COOKIE")))
+         (format t "~&chain view: JSON-RPC ~a~%" rpc)))
+      (cli
+       (setf (cl-payments.node:node-chain node) (cl-payments.chain:make-bitcoind cli))
+       (format t "~&chain view: ~a~%" cli))))
   (let ((d (env "CLP_FUNDING_DEPTH"))) (when d (setf (cl-payments.node:node-funding-depth node) (parse-integer d))))
   (let ((towers (env "CLP_TOWERS")))
     (when towers
       (setf (cl-payments.node:node-towers node) (uiop:split-string towers :separator ","))
       (format t "~&towers: ~a~%" towers)))
   (cl-payments.node:start node)
-  (when (cl-payments.node:node-chain node) (cl-payments.node:start-watcher node))
   ;; The control socket: one s-expression per line on localhost.
   (let ((cp (env "CLP_CONTROL_PORT")))
     (when cp (cl-payments.node:start-control-server node (parse-integer cp))))
-  ;; Commands arrive as files; see RUN-COMMAND-LOOP.  Its own thread, so the
-  ;; main one stays free to keep the process alive.
-  (bordeaux-threads:make-thread (lambda () (cl-payments.node:run-command-loop node))
-                                :name "clp-commands")
+  ;; This thread IS the node (see src/node.lisp's header): dial, then pump the net
+  ;; layer -- which runs every peer's and the control socket's handlers -- and run the
+  ;; file commands (see RUN-COMMANDS-ONCE) and the chain watcher, until the node stops.
   (let ((uri (env "CLP_CONNECT")))
     (when uri
-      ;; Dial on its OWN thread: this one has to stay free to keep the process
-      ;; alive, and the dialling thread must outlive the connection it opens.
-      (bordeaux-threads:make-thread
-       (lambda ()
-         (handler-case (cl-payments.node:connect-to node uri)
-           (error (e) (format t "~&outbound to ~a failed: ~a~%" uri e))))
-       :name "clp-outbound")))
-  ;; The whole point of a daemon: do not exit.
-  (loop (sleep 3600)))
+      (handler-case (cl-payments.node:connect-to node uri :keep-alive nil)
+        (error (e) (format t "~&outbound to ~a failed: ~a~%" uri e)))))
+  (cl-payments.node:serve-forever node))
