@@ -311,7 +311,7 @@ preimage, not because we read the packet — which is Phase 6.
 
 ### 4e — the daemon  **[DONE]**
 
-`src/node.lisp` and `bin/cl-payments.lisp`: a process that listens, accepts
+`src/node.lisp` and `bin/cl-payments`: a process that listens, accepts
 inbound connections, holds a peer registry, persists channel state, and answers
 `channel_reestablish` and `announcement_signatures`.
 

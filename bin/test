@@ -1,0 +1,23 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/test — cl-payments's tests, offline: the RFC and BOLT vectors for every layer, the
+;;;; stack against itself over a socket on 127.0.0.1, the chain view against a stand-in
+;;;; bitcoind, two daemons and a watchtower over a mock chain, and the command's usage.
+;;;; Exits 0 only if every check passed.  `bin/test --help'.
+
+(require :asdf)
+(when (intersection (uiop:command-line-arguments) '("-h" "--help") :test #'string=)
+  (format t "usage: bin/test~%~%Run cl-payments's offline test suite.  No network, no Lightning node.~%~%~
+             environment:~%  LISP   the Lisp to run on (default: sbcl)~%")
+  (uiop:quit 0))
+
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  (asdf:initialize-source-registry
+   `(:source-registry (:tree ,(uiop:pathname-parent-directory-pathname repo))
+                      (:exclude "vendor" "deps" ".claude" ".git") :inherit-configuration)))
+
+(uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
+                                  (asdf:test-system "cl-payments"))
+                                (format t "~&cl-payments: every test passed~%") 0)
+             (error (e) (format t "~&cl-payments: FAILED: ~a~%" e) 1)))

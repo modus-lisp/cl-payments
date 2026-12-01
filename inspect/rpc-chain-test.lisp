@@ -3,22 +3,14 @@
 ;;;; ephemeral port) that answers the way bitcoind does: the result unparsed in the reply,
 ;;;; Basic authorization from user/password or the .cookie file, errors in "error".
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/rpc-chain-test.lisp --eval '(rpc-chain-test:run)'
+;;;;   bin/test, or in an image: (asdf:load-system "cl-payments/test") (rpc-chain-test:run)
 ;;;;
 ;;;; What it pins: the method and params reach bitcoind as bitcoin-cli would send them
 ;;;; (a short integer as a number, a txid as a string); a decimal comes back as its exact
 ;;;; text, so %BTC->SAT sees 0.00012345 and not a float; an RPC error is a CHAIN-ERROR
 ;;;; carrying bitcoind's own message; a refused authorization is a CHAIN-ERROR too.
 
-(require :asdf)
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../" here))
-                      (:tree ,(merge-pathnames "../../" here))
-                      :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning))
-  (asdf:load-system "cl-payments")
-  (asdf:load-system "cl-transport/http-server"))
+;; Loaded by the cl-payments/test system, which brings in cl-payments; bin/test runs it.
 
 (defpackage #:rpc-chain-test
   (:use #:cl)
@@ -90,4 +82,6 @@
       (ignore-errors (delete-file cookie))
       (http:stop-server server)))
   (format t "~&~%~d checks, ~d failures~%" *checks* *fails*)
-  (zerop *fails*))
+  ;; An error, not NIL: test-op ignores what PERFORM returns.
+  (when (plusp *fails*) (error "rpc-chain gate: ~d failures" *fails*))
+  t)

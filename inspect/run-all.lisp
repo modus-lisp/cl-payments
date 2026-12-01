@@ -1,7 +1,7 @@
 ;;;; inspect/run-all.lisp
 ;;;;
 ;;;; The offline gate suite — every check in one command, no network, no peer,
-;;;; no Bitcoin node.  Mirrors cl-consensus's inspect/run-all.sh: if this is
+;;;; no Bitcoin node.  Mirrors cl-consensus's offline gates: if this is
 ;;;; green, the primitives and the wire format agree with the specs that define
 ;;;; them.  What it CANNOT tell you is whether a real implementation will talk to
 ;;;; us — that is inspect/live-peer.lisp, against the signet devnet.
@@ -32,6 +32,7 @@
   (run-commitment-anchors-tests)
   (run-channel-tests)
   (run-updates-tests)
-  (let ((ok (report)))
-    (unless ok (uiop:quit 1))
-    ok))
+  ;; An error, not a quit or NIL: test-op ignores what PERFORM returns, and the suite
+  ;; runs in the caller's image.
+  (unless (report) (error "cl-payments vector gates: ~d failures" (length *failures*)))
+  t)

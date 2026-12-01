@@ -13,7 +13,7 @@
 ;;;; agree with Core Lightning.
 ;;;;
 ;;;;   CL_PAYMENTS_PEER=<node_id>@127.0.0.1:9835 \
-;;;;     sbcl --load inspect/capture-gossip.lisp --quit
+;;;;     $LISP --load inspect/capture-gossip.lisp --quit
 
 (require :asdf)
 (asdf:initialize-source-registry

@@ -78,7 +78,7 @@ LN_LINE=("cln1 cln2" "cln2 cln3" "cln3 cln4" "cln2 lnd1" "cln3 lnd2")
 
 # ─── cl-payments nodes ───────────────────────────────────────────────────────
 #
-# These are OUR nodes, and they are daemons now: `bin/cl-payments.lisp` listens,
+# These are OUR nodes, and they are daemons now: `bin/cl-payments` listens,
 # accepts inbound connections, and persists channel state, so up.sh/down.sh
 # manage them the same way they manage CLN and LND.
 #
@@ -122,7 +122,7 @@ clp_id() {
     cat "$dir/node.id"; return 0
   fi
   local key; key=$(clp_key "$1")
-  sbcl --noinform --disable-debugger --non-interactive \
+  "${LISP:-sbcl}" --noinform --disable-debugger --non-interactive \
        --eval '(require :asdf)' \
        --eval "(handler-bind ((warning (function muffle-warning))) (asdf:load-system \"cl-payments\"))" \
        --eval "(princ (cl-payments.crypto:bytes->hex (cl-payments.crypto:compressed-pubkey (cl-payments.crypto:pubkey-of (cl-payments.crypto:privkey-from-hex \"$key\")))))" \
@@ -146,14 +146,14 @@ start_clp() {
   local n=$1 dir port
   dir=$(clp_dir "$n"); port=$(clp_port "$n") || return 1
   clp_running "$n" && { printf "%-10s already up\n" "$n"; return 0; }
-  # The daemon writes its own pidfile once it is up; see bin/cl-payments.lisp.
+  # The daemon writes its own pidfile once it is up; see src/cli.lisp.
   # Recording $! here would record setsid's pid, and setsid forks.
   rm -f "$(clp_pidfile "$n")"
   ( cd "$CLP_SRC" && CLP_DIR="$dir/" CLP_PORT="$port" CLP_NETWORK=signet \
       CLP_BITCOIN_CLI="$BITCOIN_CLI -signet -datadir=$BITCOIN_DATADIR" \
       CLP_CONTROL_PORT="$((port + 100))" CLP_FUNDING_DEPTH=3 \
       CLP_TOWERS="$( [ "$n" = clp3 ] && echo 127.0.0.1:$(( $(clp_port clp1) + 100 )) )" \
-      setsid nohup sbcl --non-interactive --load bin/cl-payments.lisp \
+      setsid nohup bin/cl-payments \
       >>"$LOGS/$n.out" 2>&1 & )
   # The daemon compiles on load, so it is not listening the instant it forks —
   # and it does not write its pidfile until after that.  Wait on the LISTENING

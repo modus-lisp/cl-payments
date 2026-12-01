@@ -43,14 +43,15 @@
      (:file "route")      ; pathfinding over the gossip graph
      (:file "chain")      ; the chain view: bitcoind, or a mock
      (:file "onchain")    ; BOLT #5: answering a commitment on chain
-     (:file "node"))))     ; the daemon: listener, peer registry, channel state
+     (:file "node")       ; the daemon: listener, peer registry, channel state
+     (:file "cli"))))     ; the cl-payments command (bin/cl-payments): MAIN returns an exit code
   :in-order-to ((test-op (test-op "cl-payments/test"))))
 
 (defsystem "cl-payments/test"
   :description "The offline gate suite: RFC 5869 / RFC 8439 crypto vectors, BOLT #1
                 BigSize and TLV vectors, and the BOLT #8 handshake + key-rotation
                 vectors — all from the specs, no network and no peer required."
-  :depends-on ("cl-payments")
+  :depends-on ("cl-payments" "cl-transport/http-server")   ; rpc-chain-test's stand-in bitcoind
   :serial t
   :components ((:module "inspect"
                 :serial t
@@ -73,5 +74,15 @@
                              (:file "route-test")
                              (:file "onchain-test")
                              (:file "rail-test")
-                             (:file "run-all"))))
-  :perform (test-op (o c) (uiop:symbol-call '#:cl-payments.test '#:run-all)))
+                             (:file "run-all")
+                             (:file "loopback-test")   ; the stack against itself over TCP
+                             (:file "rpc-chain-test")  ; the chain view against a stand-in bitcoind
+                             (:file "daemon-test")     ; two daemons and a tower, mock chain
+                             (:file "cli-test"))))     ; bin/cl-payments's arguments, in the image
+  ;; Each RUN signals an error on a failure: test-op ignores what PERFORM returns.
+  ;; daemon-test runs last: it selects signet for the whole image.
+  :perform (test-op (o c) (uiop:symbol-call '#:cl-payments.test '#:run-all)
+                          (uiop:symbol-call '#:loopback-test '#:run)
+                          (uiop:symbol-call '#:rpc-chain-test '#:run)
+                          (uiop:symbol-call '#:daemon-test '#:run)
+                          (uiop:symbol-call '#:cl-payments.cli-test '#:run)))

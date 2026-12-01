@@ -14,7 +14,7 @@
 ;;;;
 ;;;;   CL_PAYMENTS_PEER=<node_id>@127.0.0.1:9835 \
 ;;;;   LISTCHANNELS=/tmp/listchannels.json \
-;;;;     sbcl --load inspect/graph-diff.lisp --quit
+;;;;     $LISP --load inspect/graph-diff.lisp --quit
 
 (require :asdf)
 (asdf:initialize-source-registry

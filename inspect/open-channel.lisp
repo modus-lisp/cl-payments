@@ -14,7 +14,7 @@
 ;;;; is a 2-of-2, so broadcasting before holding a signature that returns the
 ;;;; money means an uncooperative counterparty can strand it forever.
 ;;;;
-;;;;   CL_PAYMENTS_PEER=<node_id>@127.0.0.1:9835 sbcl --load inspect/open-channel.lisp --quit
+;;;;   CL_PAYMENTS_PEER=<node_id>@127.0.0.1:9835 $LISP --load inspect/open-channel.lisp --quit
 
 (require :asdf)
 (asdf:initialize-source-registry

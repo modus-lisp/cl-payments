@@ -17,7 +17,7 @@
 ;;;; Usage (peer defaults to $CL_PAYMENTS_PEER):
 ;;;;
 ;;;;   CL_PAYMENTS_PEER=<node_id>@127.0.0.1:9835 \
-;;;;     sbcl --load inspect/live-peer.lisp --quit
+;;;;     $LISP --load inspect/live-peer.lisp --quit
 
 (require :asdf)
 (asdf:load-system "cl-payments")

@@ -14,13 +14,7 @@
 ;;;; Nothing in the channel protocol looks at the chain until Phase 8, and a
 ;;;; gate that needed bitcoind would not run in CI.
 
-(require :asdf)
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../" here))
-                      (:tree ,(merge-pathnames "../../" here))
-                      :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-payments"))
+;; Loaded by the cl-payments/test system, which brings in cl-payments; bin/test runs it.
 
 (defpackage #:daemon-test
   (:use #:cl)
@@ -270,4 +264,6 @@
                      (and sc (eq :revoked (n::sc-close-kind sc)) (n::sc-sweep-txid sc)))))))
       (ignore-errors (n:stop a)) (ignore-errors (n:stop b)) (ignore-errors (n:stop tower))))
   (format t "~&~%~d check~:p, ~d failure~:p~%" *checks* *fails*)
-  (zerop *fails*))
+  ;; An error, not NIL: test-op ignores what PERFORM returns.
+  (when (plusp *fails*) (error "daemon gate: ~d failures" *fails*))
+  t)

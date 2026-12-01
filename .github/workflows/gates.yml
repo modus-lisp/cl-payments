@@ -3,32 +3,69 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+
+# ONE PLATFORM ON PURPOSE — portable Common Lisp, no FFI, no platform calls.  The
+# repos that genuinely differ per platform say so in their own workflows.
 jobs:
-  offline-gate-suite:
+  gates:
     runs-on: ubuntu-latest
-    # The loopback gate deliberately idles for 14s and pushes 1100 messages
-    # through a real socket, so it is slower than a pure vector suite.
-    timeout-minutes: 20
+    # A hang is a failure, not a 6-hour run.  The loopback gate deliberately idles
+    # for 14s and pushes 1100 messages through a real socket, and the daemon gate
+    # runs two nodes and a tower, so this is slower than a pure vector suite.
+    timeout-minutes: 15
+    # The Lisp every step and every bin/ command runs on.
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
-          # cl-consensus, pagetree, secp256k1-fast and cl-transport are not on Quicklisp;
-          # they are vendored under deps/ and pinned by commit.
-          submodules: recursive
-      - name: Install SBCL
-        run: sudo apt-get update && sudo apt-get install -y sbcl curl
-      - name: Install Quicklisp + runtime deps
+          path: cl-payments
+
+      # cl-payments is one repo in a workspace of them, and the suite looks for siblings
+      # beside it (bin/test ignores deps/).  The list is the TRANSITIVE set — when it
+      # goes stale the failure is "Component X not found", which reads like a broken
+      # build rather than a missing line here.
+      - name: Sibling checkouts
         run: |
-          curl -sL https://beta.quicklisp.org/quicklisp.lisp -o /tmp/ql.lisp
-          sbcl --non-interactive --load /tmp/ql.lisp \
-            --eval '(quicklisp-quickstart:install)' \
-            --eval '(ql-util:without-prompting (ql:add-to-init-file))' \
-            --eval '(ql:quickload (list :usocket :bordeaux-threads :com.inuoe.jzon :hunchentoot))'
-      - name: Offline gate suite
-        run: inspect/run-all.sh
-      - name: Gate logs on failure
-        if: failure()
-        run: for f in /tmp/lnpay-gate-*.log; do echo "===== $f ====="; tail -80 "$f"; done
+          for repo in cl-consensus natrium secp256k1-fast cl-transport pagetree json-simple bobbin; do
+            git clone --depth 1 -q https://github.com/modus-lisp/$repo.git "$repo"
+          done
+
+      - name: Install SBCL
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sbcl
+
+      # QUICKLISP, for the third-party libraries this repo depends on.  On a developer's
+      # machine ~/.sbclrc has already loaded quicklisp before any gate runs, so these
+      # arrive without anybody asking -- which is exactly why the suite passed
+      # everywhere except here.  A runner has no such file.
+      #
+      # The list is every non-sibling, non-contrib dependency in the .asd files.  When
+      # it goes stale the failure is "Component X not found", one library at a time.
+      - name: Quicklisp dependencies
+        run: |
+          # RETRIED, because this is the one step that reaches the network and a
+          # transient failure here is indistinguishable from a broken repository.
+          # loom went red on "Connection reset by peer" mid-install and was diagnosed
+          # as having a non-hermetic test suite; it did not, and its suite never ran.
+          # A badge that goes red on somebody else's CDN teaches people to ignore it.
+          for attempt in 1 2 3; do
+            rm -rf ~/quicklisp
+            curl -sSLo /tmp/quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp || { sleep 5; continue; }
+            $LISP --non-interactive --load /tmp/quicklisp.lisp \
+                 --eval '(quicklisp-quickstart:install :path "~/quicklisp/")' \
+                 --eval '(ql-util:without-prompting (ql:add-to-init-file))' && break
+            echo "quicklisp install attempt $attempt failed; retrying"
+            sleep 10
+          done
+          $LISP --non-interactive --eval '(ql:quickload (list :bordeaux-threads :trivial-gray-streams))'
+      - name: Tests
+        working-directory: cl-payments
+        run: bin/test
+
+      # The command a person types, started the way they start it.
+      - name: Command
+        working-directory: cl-payments
+        run: bin/cl-payments --help
 
   # secp256k1-fast's own suite, including the concurrency check that cl-payments
   # depends on.  Run here as well as upstream: cl-payments derives an ephemeral
@@ -37,15 +74,18 @@ jobs:
   dependency-thread-safety:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
+          # the pinned secp256k1-fast is vendored under deps/
           submodules: recursive
       - name: Install SBCL
         run: sudo apt-get update && sudo apt-get install -y sbcl
       - name: secp256k1-fast test suite
         run: |
           export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$PWD\") :inherit-configuration)"
-          sbcl --non-interactive \
+          $LISP --non-interactive \
             --eval '(require :asdf)' \
             --eval '(asdf:test-system "secp256k1-fast")'

@@ -19,13 +19,7 @@
 ;;;; quiet gap and it looked like the peer had dropped us.  Lightning connections
 ;;;; are idle most of the time, so nothing but a deliberate pause catches it.
 
-(require :asdf)
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../" here))
-                      (:tree ,(merge-pathnames "../../" here))
-                      :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-payments"))
+;; Loaded by the cl-payments/test system, which brings in cl-payments; bin/test runs it.
 
 (defpackage #:loopback-test
   (:use #:cl)
@@ -233,4 +227,6 @@
   (test-error-propagation)
   (test-feature-rejection)
   (format t "~&~%~d check~:p, ~d failure~:p~%" *checks* *fails*)
-  (zerop *fails*))
+  ;; An error, not NIL: test-op ignores what PERFORM returns.
+  (when (plusp *fails*) (error "loopback gate: ~d failures" *fails*))
+  t)

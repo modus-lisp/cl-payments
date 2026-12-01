@@ -56,37 +56,46 @@ tests can and cannot see, and what is left.
                   (the stack against itself over TCP) and daemon-test (two
                   daemons and a watchtower over a mock chain)
     inspect/vectors/   the spec's published vectors, verbatim
-    bin/cl-payments.lisp   the daemon
+    bin/test      the offline test suite
+    bin/cl-payments   the daemon (its body is src/cli.lisp)
     devnet/       the private-signet environment: bitcoind, four CLN, two LND,
                   three cl-payments daemons, and integration.sh
-    deps/         cl-consensus, secp256k1-fast, cl-transport as submodules
+    deps/         cl-consensus, secp256k1-fast, cl-transport as submodules (pinned
+                  for CI's secp256k1-fast thread-safety job; bin/test uses siblings)
 
 ## Testing
 
-Three offline gates, all in CI, every check mutation-verified before it counts:
+Four offline gates, all in CI, every check mutation-verified before it counts,
+run in one image by `asdf:test-system`:
 
-    inspect/run-all.sh
+    bin/test
 
 `vectors` holds every module to the spec's numbers and stated properties;
-`loopback` runs the transport and peer stack against itself; `daemon` runs two
+`loopback` runs the transport and peer stack against itself; `rpc-chain` runs the
+JSON-RPC chain view against a stand-in bitcoind; `daemon` runs two
 node instances over TCP on a mock chain through open, payments both ways, a
 readable failure, a revoked publish punished by a tower and by the peer, and a
 reload from disk. What offline gates cannot see — a symmetric mistake both ends
-make together — is what the devnet is for.
+make together — is what the devnet is for.  The live gates (`inspect/live-peer.lisp`,
+`inspect/open-channel.lisp`, `inspect/capture-gossip.lisp`) need a real Lightning
+node and stay out of `bin/test`; each one's header says how to run it by hand.
 
 ## Quick start
 
-    git clone --recursive https://github.com/modus-lisp/cl-payments
-    cd cl-payments && inspect/run-all.sh
+    cd cl-payments && bin/test
 
-Needs SBCL (or modus) and Quicklisp's `bordeaux-threads` and
+`bin/test` and `bin/cl-payments` find the org's repos they need (cl-consensus,
+natrium, secp256k1-fast, cl-transport, pagetree, json-simple, bobbin) as
+checkouts beside this one, as in a `kiln sync` workspace; they run on `$LISP`
+(default `sbcl`, or modus). Quicklisp provides `bordeaux-threads` and
 `trivial-gray-streams`. Running the daemon:
 
     CLP_DIR=~/clp CLP_PORT=9735 CLP_NETWORK=signet \
     CLP_BITCOIN_CLI="bitcoin-cli -signet" CLP_CONTROL_PORT=9835 \
-    sbcl --non-interactive --load bin/cl-payments.lisp
+    bin/cl-payments
 
-with a 32-byte hex `node.key` in `CLP_DIR`. `CLP_BITCOIN_RPC=host:port` (with
+with a 32-byte hex `node.key` in `CLP_DIR`. `bin/cl-payments --help` lists every
+`CLP_*` variable it reads; it takes no arguments. `CLP_BITCOIN_RPC=host:port` (with
 `CLP_BITCOIN_COOKIE=<datadir>/.cookie`) speaks bitcoind's JSON-RPC instead of
 running `bitcoin-cli`, which a Lisp without subprocesses needs. The daemon's own
 thread is the node: one net thread owns the sockets (cl-consensus's net layer) and
